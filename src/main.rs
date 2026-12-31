@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf, sync::Arc, thread};
 
-use egui::{Ui, WidgetText, mutex::Mutex};
+use egui::{DroppedFileHandle, Ui, WidgetText, mutex::Mutex};
 use minijinja::{Environment, Value};
 use rfd::FileDialog;
 
@@ -11,8 +11,8 @@ fn main() -> eframe::Result {
     let env = Arc::new(Mutex::new(Environment::new()));
 
     // Application state:
-    let template_file: Arc<Mutex<Option<PathBuf>>> =
-        Arc::new(Mutex::new(Some(PathBuf::from("sample/template.html"))));
+    let template_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    // Arc::new(Mutex::new(Some(PathBuf::from("sample/template.html"))));
     let images_dir: Arc<Mutex<Option<PathBuf>>> =
         Arc::new(Mutex::new(Some(PathBuf::from("sample/images"))));
 
@@ -60,11 +60,18 @@ fn main() -> eframe::Result {
                         .lock()
                         .render_str(&template, Value::from_pairs([("images", images)]))
                         .unwrap();
+                    let dir = images_dir
+                        .lock()
+                        .as_ref()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .to_owned();
 
                     let out_file = FileDialog::new()
                         .add_filter("html", &["html"])
                         .set_file_name("index.html")
-                        .set_directory(images_dir.lock().as_ref().unwrap().parent().unwrap())
+                        .set_directory(dir)
                         .save_file();
 
                     if let Some(out_file) = out_file {
@@ -83,9 +90,12 @@ fn file_selector(
     pick: impl FnOnce() -> Option<PathBuf> + Send + 'static,
 ) {
     ui.horizontal(|ui| {
+        ui.input(|i| {
+            if !i.raw.dropped_files.is_empty() {
+                dbg!(&i.raw.dropped_files);
+            }
+        });
         let template_label = ui.label(label);
-        // if let (_, Some(_payload)) =
-        //     ui.dnd_drop_zone::<DroppedFileHandle, _>(egui::Frame::default(), |ui| {
         if ui.button("Choose").labelled_by(template_label.id).clicked() {
             let file_handle = file_handle.clone();
             // Run the file picker on a separate thread so it doesn't freeze the ui
@@ -101,9 +111,5 @@ fn file_selector(
         } else {
             ui.label("no file");
         }
-        // })
-        // {
-        //     println!("dropped")
-        // }
     });
 }
