@@ -64,7 +64,7 @@ fn main() -> eframe::Result {
                     let out_file = FileDialog::new()
                         .add_filter("html", &["html"])
                         .set_file_name("index.html")
-                        .set_directory(".")
+                        .set_directory(images_dir.lock().as_ref().unwrap().parent().unwrap())
                         .save_file();
 
                     if let Some(out_file) = out_file {
