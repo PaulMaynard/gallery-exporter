@@ -1,0 +1,11 @@
+[package]
+name = "gallery-generator"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+egui = "0.38.1"
+env_logger = "0.11.13"
+minijinja = "3.1.0"
+rfd = "0.18.0"

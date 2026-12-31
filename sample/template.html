@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>Example Gallery Page</title>
+        <style>
+            .gallery-image {
+                text-align: center;
+            }
+        </style>
+    </head>
+    <body>
+        {% for image in images %}
+        <div class="gallery-image">
+          <img src="images/{{ image.file }}" alt="{{ image.name }}">
+          <br>
+          {{ image.name }}
+        </div>
+        {% endfor %}
+    </body>
+</html>
