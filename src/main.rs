@@ -1,4 +1,4 @@
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, io::ErrorKind, path::PathBuf, sync::Arc};
 
 use iced::{
     Element, Task,
@@ -7,7 +7,7 @@ use iced::{
 use minijinja::{Environment, Value};
 use rfd::AsyncFileDialog;
 
-fn main() {
+fn main() -> iced::Result {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
 
     iced::application(
@@ -29,6 +29,7 @@ fn main() {
                     .await
                     .map(PathBuf::from)
             }),
+            last_error: None,
         },
         State::update,
         State::view,
@@ -36,13 +37,13 @@ fn main() {
     .title("Gallery Generator")
     .centered()
     .run()
-    .unwrap();
 }
 
 struct State<F, G> {
     env: Environment<'static>,
     template_file: Picker<F>,
     images_dir: Picker<G>,
+    last_error: Option<Arc<tokio::io::Error>>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +51,8 @@ enum Message {
     TemplateFile(PickerMessage),
     ImagesDir(PickerMessage),
     Run,
-    Exported,
+    ExportSuccess,
+    ExportError(Arc<tokio::io::Error>),
 }
 
 impl<F, G, O, P> State<F, G>
@@ -79,15 +81,21 @@ where
                         while let Some(file) = images.next_entry().await? {
                             images_list.push(Value::from_pairs([
                                 ("file", file.file_name().to_string_lossy()),
-                                ("name", file.path().file_prefix().unwrap().to_string_lossy()),
+                                (
+                                    "name",
+                                    file.path()
+                                        .file_prefix()
+                                        .expect("what the fuck")
+                                        .to_string_lossy(),
+                                ),
                             ]));
                         }
 
                         let rendered = env
                             .render_str(&template, Value::from_pairs([("images", images_list)]))
-                            .unwrap();
+                            .map_err(|err| tokio::io::Error::new(ErrorKind::InvalidData, err))?;
 
-                        let dir = images_dir.parent().unwrap();
+                        let dir = images_dir.parent().unwrap_or(&images_dir);
 
                         let out_file = AsyncFileDialog::new()
                             .add_filter("html", &["html"])
@@ -99,21 +107,31 @@ where
                         if let Some(out_file) = out_file {
                             tokio::fs::write(out_file.path(), rendered).await?
                         }
-                        Ok::<_, tokio::io::Error>(())
+                        Ok(())
                     },
-                    |_| Exported,
+                    |res| match res {
+                        Ok(_) => ExportSuccess,
+                        Err(e) => ExportError(Arc::new(e)),
+                    },
                 )
             }
-            Exported => Task::none(), // do nothing
+            ExportSuccess => Task::none(), // do nothing
+            ExportError(err) => {
+                self.last_error = Some(err.clone());
+                Task::none()
+            }
         }
     }
     fn view(&self) -> Element<'_, Message> {
-        column![
+        let mut col = column![
             self.template_file.view().map(Message::TemplateFile),
             self.images_dir.view().map(Message::ImagesDir),
-            button("click me!").on_press(Message::Run)
-        ]
-        .into()
+            button("click me!").on_press(Message::Run),
+        ];
+        if let Some(err) = &self.last_error {
+            col = col.push(text!("error: {err}"));
+        }
+        col.into()
     }
 }
 
