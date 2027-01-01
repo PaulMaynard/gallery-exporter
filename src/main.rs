@@ -35,6 +35,7 @@ fn main() -> iced::Result {
         State::view,
     )
     .title("Gallery Generator")
+    .window_size([600., 300.])
     .centered()
     .run()
 }
@@ -65,62 +66,13 @@ where
     fn update(&mut self, event: Message) -> Task<Message> {
         use Message::*;
         match event {
-            TemplateFile(event) => self.template_file.update(event).map(TemplateFile),
-            ImagesDir(event) => self.images_dir.update(event).map(ImagesDir),
-            Run => {
-                let env = self.env.clone();
-                let template_file = self.template_file.path.clone();
-                let images_dir = self.images_dir.path.clone();
-                Task::perform(
-                    async move {
-                        let (template, mut images) = tokio::try_join!(
-                            tokio::fs::read_to_string(&template_file),
-                            tokio::fs::read_dir(&images_dir)
-                        )?;
-                        let mut images_list = vec![];
-                        while let Some(file) = images.next_entry().await? {
-                            images_list.push(Value::from_pairs([
-                                ("file", file.file_name().to_string_lossy()),
-                                (
-                                    "name",
-                                    file.path()
-                                        .file_prefix()
-                                        .expect("what the fuck")
-                                        .to_string_lossy(),
-                                ),
-                            ]));
-                        }
-
-                        let rendered = env
-                            .render_str(&template, Value::from_pairs([("images", images_list)]))
-                            .map_err(|err| tokio::io::Error::new(ErrorKind::InvalidData, err))?;
-
-                        let dir = images_dir.parent().unwrap_or(&images_dir);
-
-                        let out_file = AsyncFileDialog::new()
-                            .add_filter("html", &["html"])
-                            .set_file_name("index.html")
-                            .set_directory(dir)
-                            .save_file()
-                            .await;
-
-                        if let Some(out_file) = out_file {
-                            tokio::fs::write(out_file.path(), rendered).await?
-                        }
-                        Ok(())
-                    },
-                    |res| match res {
-                        Ok(_) => ExportSuccess,
-                        Err(e) => ExportError(Arc::new(e)),
-                    },
-                )
-            }
-            ExportSuccess => Task::none(), // do nothing
-            ExportError(err) => {
-                self.last_error = Some(err.clone());
-                Task::none()
-            }
+            TemplateFile(event) => return self.template_file.update(event).map(TemplateFile),
+            ImagesDir(event) => return self.images_dir.update(event).map(ImagesDir),
+            Run => return self.render_template(),
+            ExportSuccess => {} // do nothing
+            ExportError(err) => self.last_error = Some(err.clone()),
         }
+        Task::none()
     }
     fn view(&self) -> Element<'_, Message> {
         let mut col = column![
@@ -129,9 +81,59 @@ where
             button("click me!").on_press(Message::Run),
         ];
         if let Some(err) = &self.last_error {
-            col = col.push(text!("error: {err}"));
+            col = col.push(text!("error: {err}").style(text::danger));
         }
         col.into()
+    }
+
+    fn render_template(&self) -> Task<Message> {
+        use Message::*;
+        let env = self.env.clone();
+        let template_file = self.template_file.path.clone();
+        let images_dir = self.images_dir.path.clone();
+        Task::perform(
+            async move {
+                let (template, mut images) = tokio::try_join!(
+                    tokio::fs::read_to_string(&template_file),
+                    tokio::fs::read_dir(&images_dir)
+                )?;
+                let mut images_list = vec![];
+                while let Some(file) = images.next_entry().await? {
+                    images_list.push(Value::from_pairs([
+                        ("file", file.file_name().to_string_lossy()),
+                        (
+                            "name",
+                            file.path()
+                                .file_prefix()
+                                .expect("what the fuck")
+                                .to_string_lossy(),
+                        ),
+                    ]));
+                }
+
+                let rendered = env
+                    .render_str(&template, Value::from_pairs([("images", images_list)]))
+                    .map_err(|err| tokio::io::Error::new(ErrorKind::InvalidData, err))?;
+
+                let dir = images_dir.parent().unwrap_or(&images_dir);
+
+                let out_file = AsyncFileDialog::new()
+                    .add_filter("html", &["html"])
+                    .set_file_name("index.html")
+                    .set_directory(dir)
+                    .save_file()
+                    .await;
+
+                if let Some(out_file) = out_file {
+                    tokio::fs::write(out_file.path(), rendered).await?
+                }
+                Ok(())
+            },
+            |res| match res {
+                Ok(_) => ExportSuccess,
+                Err(e) => ExportError(Arc::new(e)),
+            },
+        )
     }
 }
 
