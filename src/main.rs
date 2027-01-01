@@ -1,115 +1,164 @@
-use std::{fs, path::PathBuf, sync::Arc, thread};
+use std::{borrow::Cow, path::PathBuf};
 
-use egui::{DroppedFileHandle, Ui, WidgetText, mutex::Mutex};
+use iced::{
+    Element, Task,
+    widget::{button, column, row, text},
+};
 use minijinja::{Environment, Value};
-use rfd::FileDialog;
+use rfd::AsyncFileDialog;
 
-fn main() -> eframe::Result {
+fn main() {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
 
-    // Environment to hold templates
-    let env = Arc::new(Mutex::new(Environment::new()));
-
-    // Application state:
-    let template_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
-    // Arc::new(Mutex::new(Some(PathBuf::from("sample/template.html"))));
-    let images_dir: Arc<Mutex<Option<PathBuf>>> =
-        Arc::new(Mutex::new(Some(PathBuf::from("sample/images"))));
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([320.0, 240.0]),
-        ..Default::default()
-    };
-    // This fuunction runs once every tick, so nothing in here can hold it up.
-    eframe::run_ui_native("Template generator", options, move |ui, _frame| {
-        egui::CentralPanel::default().show(ui, |ui| {
-            file_selector(ui, "Template file: ", &template_file, || {
-                FileDialog::new()
+    iced::application(
+        || State {
+            env: Environment::new(),
+            template_file: Picker::new("Template file", "sample/template.html", || async {
+                println!("picking...");
+                AsyncFileDialog::new()
                     .add_filter("html", &["html"])
                     .set_directory(".")
                     .pick_file()
-            });
-            file_selector(ui, "Images folder: ", &images_dir, || {
-                FileDialog::new().set_directory(".").pick_folder()
-            });
-            if ui.button("export").clicked() {
-                let template_file = template_file.clone();
-                let images_dir = images_dir.clone();
-                let env = env.clone();
-                thread::spawn(move || {
-                    let template = fs::read_to_string(template_file.lock().as_ref().unwrap())
-                        .expect("file not found");
-
-                    let images: Vec<_> = fs::read_dir(images_dir.lock().as_ref().unwrap())
-                        .expect("images not found")
-                        .map(|file| {
-                            let file = file.unwrap();
-                            Value::from_pairs([
-                                ("file", file.file_name().display().to_string()),
-                                (
-                                    "name",
-                                    file.path().file_prefix().unwrap().display().to_string(),
-                                ),
-                            ])
-                        })
-                        .collect();
-
-                    dbg!(&images);
-
-                    let rendered = env
-                        .lock()
-                        .render_str(&template, Value::from_pairs([("images", images)]))
-                        .unwrap();
-                    let dir = images_dir
-                        .lock()
-                        .as_ref()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .to_owned();
-
-                    let out_file = FileDialog::new()
-                        .add_filter("html", &["html"])
-                        .set_file_name("index.html")
-                        .set_directory(dir)
-                        .save_file();
-
-                    if let Some(out_file) = out_file {
-                        fs::write(out_file, rendered).unwrap()
-                    }
-                });
-            }
-        });
-    })
+                    .await
+                    .map(PathBuf::from)
+            }),
+            images_dir: Picker::new("Images folder", "sample/images", || async {
+                AsyncFileDialog::new()
+                    .set_directory(".")
+                    .pick_folder()
+                    .await
+                    .map(PathBuf::from)
+            }),
+        },
+        State::update,
+        State::view,
+    )
+    .title("Gallery Generator")
+    .centered()
+    .run()
+    .unwrap();
 }
 
-fn file_selector(
-    ui: &mut Ui,
-    label: impl Into<WidgetText>,
-    file_handle: &Arc<Mutex<Option<PathBuf>>>,
-    pick: impl FnOnce() -> Option<PathBuf> + Send + 'static,
-) {
-    ui.horizontal(|ui| {
-        ui.input(|i| {
-            if !i.raw.dropped_files.is_empty() {
-                dbg!(&i.raw.dropped_files);
+struct State<F, G> {
+    env: Environment<'static>,
+    template_file: Picker<F>,
+    images_dir: Picker<G>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    TemplateFile(PickerMessage),
+    ImagesDir(PickerMessage),
+    Run,
+    Exported,
+}
+
+impl<F, G, O, P> State<F, G>
+where
+    F: Fn() -> O,
+    O: Future<Output = Option<PathBuf>> + Send + 'static,
+    G: Fn() -> P,
+    P: Future<Output = Option<PathBuf>> + Send + 'static,
+{
+    fn update(&mut self, event: Message) -> Task<Message> {
+        use Message::*;
+        match event {
+            TemplateFile(event) => self.template_file.update(event).map(TemplateFile),
+            ImagesDir(event) => self.images_dir.update(event).map(ImagesDir),
+            Run => {
+                let env = self.env.clone();
+                let template_file = self.template_file.path.clone();
+                let images_dir = self.images_dir.path.clone();
+                Task::perform(
+                    async move {
+                        let (template, mut images) = tokio::try_join!(
+                            tokio::fs::read_to_string(&template_file),
+                            tokio::fs::read_dir(&images_dir)
+                        )?;
+                        let mut images_list = vec![];
+                        while let Some(file) = images.next_entry().await? {
+                            images_list.push(Value::from_pairs([
+                                ("file", file.file_name().to_string_lossy()),
+                                ("name", file.path().file_prefix().unwrap().to_string_lossy()),
+                            ]));
+                        }
+
+                        let rendered = env
+                            .render_str(&template, Value::from_pairs([("images", images_list)]))
+                            .unwrap();
+
+                        let dir = images_dir.parent().unwrap();
+
+                        let out_file = AsyncFileDialog::new()
+                            .add_filter("html", &["html"])
+                            .set_file_name("index.html")
+                            .set_directory(dir)
+                            .save_file()
+                            .await;
+
+                        if let Some(out_file) = out_file {
+                            tokio::fs::write(out_file.path(), rendered).await?
+                        }
+                        Ok::<_, tokio::io::Error>(())
+                    },
+                    |_| Exported,
+                )
             }
-        });
-        let template_label = ui.label(label);
-        if ui.button("Choose").labelled_by(template_label.id).clicked() {
-            let file_handle = file_handle.clone();
-            // Run the file picker on a separate thread so it doesn't freeze the ui
-            thread::spawn(move || {
-                let Some(file) = pick() else {
-                    return;
-                };
-                *file_handle.lock() = Some(file);
-            });
+            Exported => Task::none(), // do nothing
         }
-        if let Some(file) = file_handle.lock().as_ref() {
-            ui.label(file.file_name().expect("user error").to_string_lossy());
-        } else {
-            ui.label("no file");
+    }
+    fn view(&self) -> Element<'_, Message> {
+        column![
+            self.template_file.view().map(Message::TemplateFile),
+            self.images_dir.view().map(Message::ImagesDir),
+            button("click me!").on_press(Message::Run)
+        ]
+        .into()
+    }
+}
+
+struct Picker<F> {
+    label: Cow<'static, str>,
+    pub path: PathBuf,
+    pick: F,
+}
+
+#[derive(Debug, Clone)]
+enum PickerMessage {
+    ButtonPressed,
+    PickedFile(PathBuf),
+}
+
+impl<F, O> Picker<F>
+where
+    F: Fn() -> O,
+    O: Future<Output = Option<PathBuf>> + Send + 'static,
+{
+    fn new(label: impl Into<Cow<'static, str>>, path: impl Into<PathBuf>, pick: F) -> Self {
+        Self {
+            label: label.into(),
+            path: path.into(),
+            pick,
         }
-    });
+    }
+
+    fn update(&mut self, event: PickerMessage) -> Task<PickerMessage> {
+        use PickerMessage::*;
+        match event {
+            ButtonPressed => {
+                return Task::future((self.pick)()).and_then(|path| Task::done(PickedFile(path)));
+            }
+            PickedFile(path) => self.path = path,
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, PickerMessage> {
+        row![
+            text(&self.label),
+            button("Choose file").on_press(PickerMessage::ButtonPressed),
+            text(self.path.to_string_lossy())
+        ]
+        .into()
+    }
 }
