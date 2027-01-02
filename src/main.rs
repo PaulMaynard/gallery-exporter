@@ -103,7 +103,10 @@ where
             ImagesDir(event) => return self.images_dir.update(event).map(TemplateFile),
             // FileHovered => {}
             FileDropped(path) => self.dropped_file = Some(path),
-            Run => return self.render_template(),
+            Run => return Task::batch([
+                self.render_template()
+                
+            ],
             ExportSuccess => {} // do nothing
             ExportError(err) => self.last_error = Some(err.clone()),
         }
