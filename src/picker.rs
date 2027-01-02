@@ -73,7 +73,7 @@ where
             if self.path.is_some() {
                 border = border.color(theme.palette().success);
             }
-            container::Style { border, ..base }
+            base.border(border)
         })
     }
 }

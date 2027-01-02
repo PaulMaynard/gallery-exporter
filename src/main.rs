@@ -155,6 +155,7 @@ where
         }
 
         col = col.push(run);
+
         col
     }
     fn subscription(&self) -> Subscription<Message> {
@@ -169,8 +170,12 @@ where
         use Message::*;
         let env = self.env.clone();
         // This function should only be called when both files are loaded
-        let template_file = self.template_file.path.clone().expect("no template file");
-        let images_dir = self.images_dir.path.clone().expect("no images dir");
+        let Some(template_file) = self.template_file.path.clone() else {
+            return Task::done(ReportError("no template file".to_string()));
+        };
+        let Some(images_dir) = self.images_dir.path.clone() else {
+            return Task::done(ReportError("no images dir".to_string()));
+        };
         Task::perform(
             async move {
                 let (template, mut images) = tokio::try_join!(
