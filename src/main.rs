@@ -1,38 +1,50 @@
-use std::{borrow::Cow, io::ErrorKind, path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use iced::{
     Element,
     Length::Fill,
     Subscription, Task,
-    alignment::Horizontal,
-    event,
-    widget::{Column, Container, button, column, container, mouse_area, row, space, text},
+    widget::{Column, button, row, text},
     window,
 };
 use minijinja::{Environment, Value};
 use rfd::AsyncFileDialog;
 
+use crate::{
+    picker::{Picker, PickerMessage},
+    settings::{load_settings, save_settings},
+};
+
+mod picker;
+mod settings;
+
+type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
+
 fn main() -> iced::Result {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
 
     iced::application(
-        || {
-            State::new(
-                Picker::new("Template file", || async {
-                    AsyncFileDialog::new()
-                        .add_filter("html", &["html"])
-                        .set_directory(".")
-                        .pick_file()
-                        .await
-                        .map(PathBuf::from)
-                }),
-                Picker::new("Images folder", || async {
-                    AsyncFileDialog::new()
-                        .set_directory(".")
-                        .pick_folder()
-                        .await
-                        .map(PathBuf::from)
-                }),
+        move || {
+            (
+                // it's ugly that the closures have to be up here. can this be fixed?
+                State::new(
+                    Picker::new("Template file", || async {
+                        AsyncFileDialog::new()
+                            .add_filter("html", &["html"])
+                            .set_directory(".")
+                            .pick_file()
+                            .await
+                            .map(PathBuf::from)
+                    }),
+                    Picker::new("Images folder", || async {
+                        AsyncFileDialog::new()
+                            .set_directory(".")
+                            .pick_folder()
+                            .await
+                            .map(PathBuf::from)
+                    }),
+                ),
+                load_settings(),
             )
         },
         State::update,
@@ -49,18 +61,27 @@ struct State<F, G> {
     env: Environment<'static>,
     template_file: Picker<F>,
     images_dir: Picker<G>,
-    last_error: Option<Arc<tokio::io::Error>>,
+    last_error: ErrorState,
     dropped_file: Option<PathBuf>,
+}
+
+enum ErrorState {
+    /// No error or success has occurred
+    None,
+    /// An error occured at or since last export
+    Error(String),
+    /// Last export was successful and no errors have occured
+    Success,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
+    ReportError(String),
     TemplateFile(PickerMessage),
     ImagesDir(PickerMessage),
     FileDropped(PathBuf),
     Run,
     ExportSuccess,
-    ExportError(Arc<tokio::io::Error>),
 }
 
 impl<F, G, O, P> State<F, G>
@@ -75,7 +96,7 @@ where
             env: Environment::new(),
             template_file,
             images_dir,
-            last_error: None,
+            last_error: ErrorState::None,
             dropped_file: None,
         }
     }
@@ -83,6 +104,7 @@ where
     fn update(&mut self, event: Message) -> Task<Message> {
         use Message::*;
         match event {
+            ReportError(err) => self.last_error = ErrorState::Error(err),
             TemplateFile(PickerMessage::MouseMove) if let Some(file) = self.dropped_file.take() => {
                 return Task::batch([
                     self.template_file.update(PickerMessage::PickedFile(file)),
@@ -103,12 +125,16 @@ where
             ImagesDir(event) => return self.images_dir.update(event).map(TemplateFile),
             // FileHovered => {}
             FileDropped(path) => self.dropped_file = Some(path),
-            Run => return Task::batch([
-                self.render_template()
-                
-            ],
-            ExportSuccess => {} // do nothing
-            ExportError(err) => self.last_error = Some(err.clone()),
+            Run => {
+                return Task::batch([
+                    self.render_template(),
+                    save_settings(
+                        self.template_file.path.as_deref(),
+                        self.images_dir.path.as_deref(),
+                    ),
+                ]);
+            }
+            ExportSuccess => self.last_error = ErrorState::Success,
         }
         Task::none()
     }
@@ -117,8 +143,10 @@ where
             Element::from(self.template_file.view()).map(Message::TemplateFile),
             Element::from(self.images_dir.view()).map(Message::ImagesDir),
         ]);
-        if let Some(err) = &self.last_error {
-            col = col.push(text!("error: {err}").style(text::danger));
+        match &self.last_error {
+            ErrorState::None => {}
+            ErrorState::Error(err) => col = col.push(text(err).style(text::danger)),
+            ErrorState::Success => col = col.push(text("Success!").style(text::success)),
         }
 
         let mut run = button("click me!").width(Fill);
@@ -130,9 +158,9 @@ where
         col
     }
     fn subscription(&self) -> Subscription<Message> {
-        use event::Event::*;
-        event::listen_with(|event, _, _| match event {
-            Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+        use window::Event::*;
+        window::events().filter_map(|(_id, event)| match event {
+            FileDropped(path) => Some(Message::FileDropped(path)),
             _ => None,
         })
     }
@@ -163,9 +191,11 @@ where
                     ]));
                 }
 
-                let rendered = env
-                    .render_str(&template, Value::from_pairs([("images", images_list)]))
-                    .map_err(|err| tokio::io::Error::new(ErrorKind::InvalidData, err))?;
+                let rendered = env.render_named_str(
+                    &template_file.file_name().unwrap().to_string_lossy(),
+                    &template,
+                    Value::from_pairs([("images", images_list)]),
+                )?;
 
                 let dir = images_dir.parent().unwrap_or(&images_dir);
 
@@ -181,81 +211,10 @@ where
                 }
                 Ok(())
             },
-            |res| match res {
+            |res: Result<(), Error>| match res {
                 Ok(_) => ExportSuccess,
-                Err(e) => ExportError(Arc::new(e)),
+                Err(e) => ReportError(e.to_string()),
             },
         )
-    }
-}
-
-struct Picker<F> {
-    label: Cow<'static, str>,
-    pub path: Option<PathBuf>,
-    pick: F,
-}
-
-#[derive(Debug, Clone)]
-enum PickerMessage {
-    ButtonPressed,
-    PickedFile(PathBuf),
-    MouseMove,
-}
-
-impl<F, O> Picker<F>
-where
-    F: Fn() -> O,
-    O: Future<Output = Option<PathBuf>> + Send + 'static,
-{
-    fn new(label: impl Into<Cow<'static, str>>, pick: F) -> Self {
-        Self {
-            label: label.into(),
-            path: None,
-            pick,
-        }
-    }
-
-    fn update(&mut self, event: PickerMessage) -> Task<PickerMessage> {
-        use PickerMessage::*;
-        match event {
-            ButtonPressed => {
-                return Task::future((self.pick)()).and_then(|path| Task::done(PickedFile(path)));
-            }
-            PickedFile(path) => self.path = Some(path),
-            MouseMove => {} // We do nothing with this, it's a dispatch for the parent window
-        }
-        Task::none()
-    }
-
-    fn view(&self) -> Container<'_, PickerMessage> {
-        use PickerMessage::*;
-        container(
-            mouse_area(
-                column![
-                    text(&self.label),
-                    space::vertical(),
-                    button("Choose file").on_press(ButtonPressed),
-                    text(
-                        self.path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy())
-                            .unwrap_or("<no file>".into())
-                    )
-                ]
-                .align_x(Horizontal::Center)
-                .width(Fill)
-                .height(Fill),
-            )
-            .on_move(|_| MouseMove)
-            .on_press(ButtonPressed),
-        )
-        .style(|theme| {
-            let base = container::bordered_box(theme);
-            let mut border = base.border.width(4).rounded(0);
-            if self.path.is_some() {
-                border = border.color(theme.palette().success);
-            }
-            container::Style { border, ..base }
-        })
     }
 }
