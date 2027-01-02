@@ -1,8 +1,13 @@
 use std::{borrow::Cow, io::ErrorKind, path::PathBuf, sync::Arc};
 
 use iced::{
-    Element, Task,
-    widget::{button, column, row, text},
+    Element,
+    Length::Fill,
+    Subscription, Task,
+    alignment::Horizontal,
+    event,
+    widget::{Column, Container, button, column, container, mouse_area, row, space, text},
+    window,
 };
 use minijinja::{Environment, Value};
 use rfd::AsyncFileDialog;
@@ -11,29 +16,30 @@ fn main() -> iced::Result {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
 
     iced::application(
-        || State {
-            env: Environment::new(),
-            template_file: Picker::new("Template file", "sample/template.html", || async {
-                println!("picking...");
-                AsyncFileDialog::new()
-                    .add_filter("html", &["html"])
-                    .set_directory(".")
-                    .pick_file()
-                    .await
-                    .map(PathBuf::from)
-            }),
-            images_dir: Picker::new("Images folder", "sample/images", || async {
-                AsyncFileDialog::new()
-                    .set_directory(".")
-                    .pick_folder()
-                    .await
-                    .map(PathBuf::from)
-            }),
-            last_error: None,
+        || {
+            State::new(
+                Picker::new("Template file", "sample/template.html", || async {
+                    println!("picking...");
+                    AsyncFileDialog::new()
+                        .add_filter("html", &["html"])
+                        .set_directory(".")
+                        .pick_file()
+                        .await
+                        .map(PathBuf::from)
+                }),
+                Picker::new("Images folder", "sample/images", || async {
+                    AsyncFileDialog::new()
+                        .set_directory(".")
+                        .pick_folder()
+                        .await
+                        .map(PathBuf::from)
+                }),
+            )
         },
         State::update,
         State::view,
     )
+    .subscription(State::subscription)
     .title("Gallery Generator")
     .window_size([600., 300.])
     .centered()
@@ -45,12 +51,14 @@ struct State<F, G> {
     template_file: Picker<F>,
     images_dir: Picker<G>,
     last_error: Option<Arc<tokio::io::Error>>,
+    dropped_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     TemplateFile(PickerMessage),
     ImagesDir(PickerMessage),
+    FileDropped(PathBuf),
     Run,
     ExportSuccess,
     ExportError(Arc<tokio::io::Error>),
@@ -63,27 +71,60 @@ where
     G: Fn() -> P,
     P: Future<Output = Option<PathBuf>> + Send + 'static,
 {
+    fn new(template_file: Picker<F>, images_dir: Picker<G>) -> Self {
+        State {
+            env: Environment::new(),
+            template_file,
+            images_dir,
+            last_error: None,
+            dropped_file: None,
+        }
+    }
+
     fn update(&mut self, event: Message) -> Task<Message> {
         use Message::*;
         match event {
-            TemplateFile(event) => return self.template_file.update(event).map(TemplateFile),
-            ImagesDir(event) => return self.images_dir.update(event).map(ImagesDir),
+            TemplateFile(PickerMessage::MouseMove) if let Some(file) = self.dropped_file.take() => {
+                return self
+                    .template_file
+                    .update(PickerMessage::PickedFile(file))
+                    .map(TemplateFile);
+            }
+            TemplateFile(event) => {
+                return self.template_file.update(event).map(TemplateFile);
+            }
+            ImagesDir(PickerMessage::MouseMove) if let Some(file) = self.dropped_file.take() => {
+                return self
+                    .images_dir
+                    .update(PickerMessage::PickedFile(file))
+                    .map(ImagesDir);
+            }
+            ImagesDir(event) => return self.images_dir.update(event).map(TemplateFile),
+            // FileHovered => {}
+            FileDropped(path) => self.dropped_file = Some(path),
             Run => return self.render_template(),
             ExportSuccess => {} // do nothing
             ExportError(err) => self.last_error = Some(err.clone()),
         }
         Task::none()
     }
-    fn view(&self) -> Element<'_, Message> {
-        let mut col = column![
-            self.template_file.view().map(Message::TemplateFile),
-            self.images_dir.view().map(Message::ImagesDir),
-            button("click me!").on_press(Message::Run),
-        ];
+    fn view(&self) -> Column<'_, Message> {
+        let mut col = Column::with_capacity(3).push(row![
+            Element::from(self.template_file.view()).map(Message::TemplateFile),
+            Element::from(self.images_dir.view()).map(Message::ImagesDir),
+        ]);
         if let Some(err) = &self.last_error {
             col = col.push(text!("error: {err}").style(text::danger));
         }
-        col.into()
+        col = col.push(button("click me!").on_press(Message::Run).width(Fill));
+        col
+    }
+    fn subscription(&self) -> Subscription<Message> {
+        use event::Event::*;
+        event::listen_with(|event, _, _| match event {
+            Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            _ => None,
+        })
     }
 
     fn render_template(&self) -> Task<Message> {
@@ -147,6 +188,7 @@ struct Picker<F> {
 enum PickerMessage {
     ButtonPressed,
     PickedFile(PathBuf),
+    MouseMove,
 }
 
 impl<F, O> Picker<F>
@@ -169,16 +211,34 @@ where
                 return Task::future((self.pick)()).and_then(|path| Task::done(PickedFile(path)));
             }
             PickedFile(path) => self.path = path,
+            MouseMove => {} // We do nothing with this, it's a dispatch for the parent window
         }
         Task::none()
     }
 
-    fn view(&self) -> Element<'_, PickerMessage> {
-        row![
-            text(&self.label),
-            button("Choose file").on_press(PickerMessage::ButtonPressed),
-            text(self.path.to_string_lossy())
-        ]
-        .into()
+    fn view(&self) -> Container<'_, PickerMessage> {
+        use PickerMessage::*;
+        container(
+            mouse_area(
+                column![
+                    text(&self.label),
+                    space::vertical(),
+                    button("Choose file").on_press(ButtonPressed),
+                    text(self.path.to_string_lossy())
+                ]
+                .align_x(Horizontal::Center)
+                .width(Fill)
+                .height(Fill),
+            )
+            .on_move(|_| MouseMove)
+            .on_press(ButtonPressed),
+        )
+        .style(|theme| {
+            let base = container::bordered_box(theme);
+            container::Style {
+                border: base.border.width(4).rounded(0),
+                ..base
+            }
+        })
     }
 }
