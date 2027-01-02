@@ -18,8 +18,7 @@ fn main() -> iced::Result {
     iced::application(
         || {
             State::new(
-                Picker::new("Template file", "sample/template.html", || async {
-                    println!("picking...");
+                Picker::new("Template file", || async {
                     AsyncFileDialog::new()
                         .add_filter("html", &["html"])
                         .set_directory(".")
@@ -27,7 +26,7 @@ fn main() -> iced::Result {
                         .await
                         .map(PathBuf::from)
                 }),
-                Picker::new("Images folder", "sample/images", || async {
+                Picker::new("Images folder", || async {
                     AsyncFileDialog::new()
                         .set_directory(".")
                         .pick_folder()
@@ -85,19 +84,21 @@ where
         use Message::*;
         match event {
             TemplateFile(PickerMessage::MouseMove) if let Some(file) = self.dropped_file.take() => {
-                return self
-                    .template_file
-                    .update(PickerMessage::PickedFile(file))
-                    .map(TemplateFile);
+                return Task::batch([
+                    self.template_file.update(PickerMessage::PickedFile(file)),
+                    self.template_file.update(PickerMessage::MouseMove),
+                ])
+                .map(TemplateFile);
             }
             TemplateFile(event) => {
                 return self.template_file.update(event).map(TemplateFile);
             }
             ImagesDir(PickerMessage::MouseMove) if let Some(file) = self.dropped_file.take() => {
-                return self
-                    .images_dir
-                    .update(PickerMessage::PickedFile(file))
-                    .map(ImagesDir);
+                return Task::batch([
+                    self.images_dir.update(PickerMessage::PickedFile(file)),
+                    self.images_dir.update(PickerMessage::MouseMove),
+                ])
+                .map(ImagesDir);
             }
             ImagesDir(event) => return self.images_dir.update(event).map(TemplateFile),
             // FileHovered => {}
@@ -116,7 +117,13 @@ where
         if let Some(err) = &self.last_error {
             col = col.push(text!("error: {err}").style(text::danger));
         }
-        col = col.push(button("click me!").on_press(Message::Run).width(Fill));
+
+        let mut run = button("click me!").width(Fill);
+        if self.template_file.path.is_some() && self.images_dir.path.is_some() {
+            run = run.on_press(Message::Run);
+        }
+
+        col = col.push(run);
         col
     }
     fn subscription(&self) -> Subscription<Message> {
@@ -130,8 +137,9 @@ where
     fn render_template(&self) -> Task<Message> {
         use Message::*;
         let env = self.env.clone();
-        let template_file = self.template_file.path.clone();
-        let images_dir = self.images_dir.path.clone();
+        // This function should only be called when both files are loaded
+        let template_file = self.template_file.path.clone().expect("no template file");
+        let images_dir = self.images_dir.path.clone().expect("no images dir");
         Task::perform(
             async move {
                 let (template, mut images) = tokio::try_join!(
@@ -180,7 +188,7 @@ where
 
 struct Picker<F> {
     label: Cow<'static, str>,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pick: F,
 }
 
@@ -196,10 +204,10 @@ where
     F: Fn() -> O,
     O: Future<Output = Option<PathBuf>> + Send + 'static,
 {
-    fn new(label: impl Into<Cow<'static, str>>, path: impl Into<PathBuf>, pick: F) -> Self {
+    fn new(label: impl Into<Cow<'static, str>>, pick: F) -> Self {
         Self {
             label: label.into(),
-            path: path.into(),
+            path: None,
             pick,
         }
     }
@@ -210,7 +218,7 @@ where
             ButtonPressed => {
                 return Task::future((self.pick)()).and_then(|path| Task::done(PickedFile(path)));
             }
-            PickedFile(path) => self.path = path,
+            PickedFile(path) => self.path = Some(path),
             MouseMove => {} // We do nothing with this, it's a dispatch for the parent window
         }
         Task::none()
@@ -224,7 +232,12 @@ where
                     text(&self.label),
                     space::vertical(),
                     button("Choose file").on_press(ButtonPressed),
-                    text(self.path.to_string_lossy())
+                    text(
+                        self.path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy())
+                            .unwrap_or("<no file>".into())
+                    )
                 ]
                 .align_x(Horizontal::Center)
                 .width(Fill)
@@ -235,10 +248,11 @@ where
         )
         .style(|theme| {
             let base = container::bordered_box(theme);
-            container::Style {
-                border: base.border.width(4).rounded(0),
-                ..base
+            let mut border = base.border.width(4).rounded(0);
+            if self.path.is_some() {
+                border = border.color(theme.palette().success);
             }
+            container::Style { border, ..base }
         })
     }
 }
